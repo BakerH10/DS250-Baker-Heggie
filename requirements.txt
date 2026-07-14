@@ -1,0 +1,6 @@
+polars
+pandas
+numpy
+pyarrow
+scikit-learn
+lets-plot

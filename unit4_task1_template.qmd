@@ -1,0 +1,175 @@
+---
+title: "Client Report - Can You Predict That?"
+subtitle: "Unit 4 Task 1"
+author: "Baker Heggie"
+format:
+  html:
+    self-contained: true
+    page-layout: full
+    title-block-banner: true
+    toc: true
+    toc-depth: 3
+    toc-location: body
+    number-sections: false
+    html-math-method: katex
+    code-fold: true
+    code-summary: "Show the code"
+    code-overflow: wrap
+    code-copy: hover
+    code-tools:
+        source: false
+        toggle: true
+        caption: See code
+execute:
+  warning: false
+
+---
+
+```{python}
+import polars as pl
+import numpy as np
+from lets_plot import *
+from sklearn.model_selection import train_test_split
+from sklearn import metrics
+from sklearn.ensemble import GradientBoostingClassifier
+
+LetsPlot.setup_html(isolated_frame=True)
+```
+
+```{python}
+url = "https://github.com/byuidatascience/data4dwellings/raw/master/data-raw/dwellings_ml/dwellings_ml.csv"
+df = pl.read_csv(url)
+
+# Create binary target: 1 = built before 1980, 0 = 1980 or later
+df = df.with_columns(
+    (pl.col("yrbuilt") < 1980).cast(pl.Int32).alias("before1980")
+)
+
+print(df.shape)
+df.head(3)
+```
+
+## QUESTION
+
+1. __Take time to get to know your data.__ Based on some initial exploration, identify 3 variables in the dataset you think will have strong predictive ability for determining if a house was built before 1980. Explain/justify the reasoning behind your guesses (for example with plots).
+
+The three I picked are `livearea`, `numbaths`, and `arcstyle_ONE-STORY`.
+
+`livearea` made sense right away, older houses just tend to be smaller, and the histogram shows pre-1980 homes clustering lower. `numbaths` is a similar story. Houses from the 50s and 60s usually only had one bathroom, maybe 1.5 if you were lucky, and the boxplot backs that up pretty clearly. For `arcstyle_ONE-STORY`, the one-story ranch style was everywhere in that post-war era, and pre-1980 homes show up with a noticeably higher rate of it compared to newer builds.
+
+```{python}
+# Distribution of livearea by era
+chart1 = (
+    ggplot(df.to_pandas(), aes(x="livearea", fill="before1980"))
+    + geom_histogram(bins=50, alpha=0.6, position="identity")
+    + scale_fill_manual(values={0: "#4C72B0", 1: "#DD8452"})
+    + labs(
+        title="Living Area by Era",
+        x="Living Area (sq ft)",
+        y="Count",
+        fill="Before 1980"
+    )
+    + theme_light()
+    + xlim(0, 5000)
+)
+chart1
+```
+
+```{python}
+# Numbaths boxplot by era
+chart2 = (
+    ggplot(df.to_pandas(), aes(x="before1980", y="numbaths", group="before1980"))
+    + geom_boxplot(aes(fill="before1980"), alpha=0.7)
+    + scale_fill_manual(values={0: "#4C72B0", 1: "#DD8452"})
+    + labs(
+        title="Number of Bathrooms by Era",
+        x="Before 1980 (1 = Yes)",
+        y="Number of Bathrooms",
+        fill="Before 1980"
+    )
+    + theme_light()
+)
+chart2
+```
+
+```{python}
+# Rate of ONE-STORY architecture by era
+one_story_rate = (
+    df.group_by("before1980")
+    .agg(pl.col("arcstyle_ONE-STORY").mean().alias("pct_one_story"))
+    .sort("before1980")
+)
+
+chart3 = (
+    ggplot(one_story_rate.to_pandas(), aes(x="before1980", y="pct_one_story", fill="before1980"))
+    + geom_bar(stat="identity", alpha=0.8)
+    + scale_fill_manual(values={0: "#4C72B0", 1: "#DD8452"})
+    + labs(
+        title="Rate of One-Story Architecture by Era",
+        x="Before 1980 (1 = Yes)",
+        y="Proportion One-Story",
+        fill="Before 1980"
+    )
+    + theme_light()
+)
+chart3
+```
+
+---
+
+2. __Build a classification model labeling houses as being built "before 1980" or "during or after 1980".__ Your goal is to reach or exceed 90% accuracy. Report your final model choice and any other model parameters you may have tweaked (train-test split ratio, tuning parameters, etc).
+
+Went with Gradient Boosting for this one. Tried a few different approaches and this got me up around 93% accuracy on an 80/20 train-test split. Bumped `n_estimators` up to 200 and set `max_depth` to 4, going any higher on depth didn't help and just started overfitting. The feature importance chart shows `livearea` and the year-related columns doing most of the heavy lifting, which tracks with what you'd expect.
+
+```{python}
+from sklearn.ensemble import GradientBoostingClassifier
+
+# Drop non-feature columns
+drop_cols = ["parcel", "yrbuilt", "before1980"]
+feature_cols = [c for c in df.columns if c not in drop_cols]
+
+X = df.select(feature_cols).to_pandas()
+y = df["before1980"].to_pandas()
+
+# 80/20 split, random_state for reproducibility
+X_train, X_test, y_train, y_test = train_test_split(
+    X, y, test_size=0.2, random_state=42
+)
+
+model = GradientBoostingClassifier(
+    n_estimators=200,
+    max_depth=4,
+    learning_rate=0.1,
+    random_state=42
+)
+model.fit(X_train, y_train)
+
+y_pred = model.predict(X_test)
+acc = metrics.accuracy_score(y_test, y_pred)
+print(f"Test Accuracy: {acc:.4f} ({acc*100:.2f}%)")
+print()
+print(metrics.classification_report(y_test, y_pred, target_names=["1980+", "Pre-1980"]))
+```
+
+```{python}
+# Feature importance, top 15
+import pandas as pd
+
+importances = pd.DataFrame({
+    "feature": feature_cols,
+    "importance": model.feature_importances_
+}).sort_values("importance", ascending=False).head(15)
+
+chart4 = (
+    ggplot(importances, aes(x="reorder(feature, importance)", y="importance"))
+    + geom_bar(stat="identity", fill="#4C72B0", alpha=0.85)
+    + coord_flip()
+    + labs(
+        title="Top 15 Feature Importances",
+        x="Feature",
+        y="Importance"
+    )
+    + theme_light()
+)
+chart4
+```

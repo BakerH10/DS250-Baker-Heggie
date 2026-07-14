@@ -1,0 +1,355 @@
+---
+title: "Client Report - Star Wars for Dummies"
+subtitle: "Unit 5 Task 3"
+author: "Baker Heggie"
+format:
+  html:
+    self-contained: true
+    page-layout: full
+    title-block-banner: true
+    toc: true
+    toc-depth: 3
+    toc-location: body
+    number-sections: false
+    html-math-method: katex
+    code-fold: true
+    code-summary: "Show the code"
+    code-overflow: wrap
+    code-copy: hover
+    code-tools:
+        source: false
+        toggle: true
+        caption: See code
+execute:
+  warning: false
+
+---
+
+```{python}
+import polars as pl
+import numpy as np
+from lets_plot import *
+import polars.selectors as cs
+from sklearn.model_selection import train_test_split
+from sklearn import metrics
+from sklearn.ensemble import RandomForestClassifier
+
+LetsPlot.setup_html(isolated_frame=True)
+
+data_url = "https://byuidatascience.github.io/DS250-Course-Polars/Data/StarWars_with_emails.csv"
+```
+
+```{python}
+# Build column names from rows 10 and 11
+a = pl.Series(
+    pl.read_csv(data_url, skip_rows=10, n_rows=1, has_header=False,
+                encoding="utf8-lossy").row(0)
+)
+
+a[2] = "seen_any"
+
+a = (
+    a.str.replace(r".+seen.+", "seen_")
+     .str.replace(r".+rank.+", "rank_")
+     .str.replace(r"(.+favorably.+)", "fav_")
+     .fill_null(strategy="forward")
+     .str.replace("�+", "")
+     .str.strip_chars()
+     .str.to_lowercase()
+     .str.replace_all(" ", "_")
+     .str.replace(r"location(.+)", "location")
+)
+a[3]  = "star_wars_fan"
+a[30] = "who_shot_first"
+a[31] = "know_expanded_universe"
+a[32] = "expanded_universe_fan"
+a[33] = "star_trek_fan"
+
+b = pl.Series(
+    pl.read_csv(data_url, skip_rows=11, n_rows=1, has_header=False,
+                encoding="utf8-lossy").row(0)
+)
+b = (
+    b.str.replace(r"Star Wars: (Episode \w+) .+", "${1}")
+     .str.replace("Response", "")
+     .str.replace_all(" ", "_")
+     .fill_null("")
+     .str.strip_chars()
+)
+
+new_names = (a + b).to_list()
+
+df = pl.read_csv(
+    data_url, skip_rows=12, has_header=False, new_columns=new_names
+)
+```
+
+---
+
+## Executive Summary
+
+- Pulled first name, last name, and email domain out of the email column with regex for all 1,186 respondents. Three domains showed up after lowercasing: gmail (707), myorg (286), yahoo (193).
+- Filtered down to the 835 people who'd seen at least one film, then recoded age, education, income, and favorability into numbers so they'd work in a model.
+- Built a Random Forest to predict whether someone makes $50k or more. Landed around 67-70% accuracy. Also rebuilt two charts from the original 538 article to make sure the data checks out.
+
+---
+
+## Methods
+
+### Task 1 - Regex: Name and Domain Extraction
+
+Emails come in a few different formats. Some use dots, some use underscores, some just smash the names together.
+
+```{python}
+df = df.with_columns(
+    pl.col("email").str.strip_chars().str.extract(r"^([^@]+)@", 1).alias("local"),
+    pl.col("email").str.extract(r"@(.+)$", 1).str.strip_chars()
+        .str.to_lowercase().alias("email_domain"),
+)
+
+df = df.with_columns(
+    pl.col("local").str.extract(r"^([A-Za-z]+)", 1).alias("part1"),
+    pl.col("local").str.extract(r"([A-Za-z]+)$", 1).alias("part2"),
+    pl.col("local").str.contains(r"\.").alias("is_dot"),
+)
+
+df = df.with_columns(
+    pl.when("is_dot").then(pl.col("part1")).otherwise(pl.col("part2")).alias("first_name"),
+    pl.when("is_dot").then(pl.col("part2")).otherwise(pl.col("part1")).alias("last_name"),
+).drop(["local", "part1", "part2", "is_dot"])
+
+df.select("email", "first_name", "last_name", "email_domain").head(5)
+```
+
+```{python}
+domain_counts = (
+    df.group_by("email_domain")
+    .len()
+    .sort("len", descending=True)
+)
+domain_counts
+```
+
+No nulls in any of the three new columns across all 1,186 rows. Domain breakdown was gmail (707), myorg (286), yahoo (193).
+
+---
+
+### Task 2 - Filter & Recode for Machine Learning
+
+We're supposed to use the individual movie columns to filter, not `seen_any`. So I checked if any of the six film columns had a value. If at least one did, that person stays in. Ended up with 835 rows.
+
+```{python}
+seen_cols = [c for c in df.columns if c.startswith("seen_") and c != "seen_any"]
+print("Seen columns:", seen_cols)
+
+df_seen = df.filter(
+    pl.any_horizontal([pl.col(c).is_not_null() for c in seen_cols])
+)
+print(f"Rows after filter: {df_seen.shape[0]}")
+```
+
+```{python}
+# Age ranges to ordinal integers
+age_map = {
+    "18-29":  1,
+    "30-44":  2,
+    "45-60":  3,
+    "> 60":   4,
+}
+df_seen = df_seen.with_columns(
+    pl.col("age").replace(age_map).cast(pl.Float64).alias("age_num")
+).drop("age")
+
+# Education to ordinal integers
+edu_map = {
+    "Less than high school degree":              1,
+    "High school degree":                        2,
+    "Some college or Associate degree":          3,
+    "Bachelor degree":                           4,
+    "Graduate degree":                           5,
+}
+df_seen = df_seen.with_columns(
+    pl.col("education").replace(edu_map).cast(pl.Float64).alias("edu_num")
+).drop("education")
+
+# Household income to ordinal integers
+# NOTE: column is actually named "household_income" in this dataset, not "income"
+income_map = {
+    "$0 - $24,999":       1,
+    "$25,000 - $49,999":  2,
+    "$50,000 - $99,999":  3,
+    "$100,000 - $149,999":4,
+    "$150,000+":          5,
+}
+df_seen = df_seen.with_columns(
+    pl.col("household_income").replace(income_map).cast(pl.Float64).alias("income_num")
+).drop("household_income")
+
+# Favorability ratings to ordinal integers (applied to all fav_ columns)
+fav_map = {
+    "Unfamiliar (N/A)":                                   0,
+    "Very unfavorably":                                   1,
+    "Somewhat unfavorably":                               2,
+    "Neither favorably nor unfavorably (neutral)":        3,
+    "Somewhat favorably":                                 4,
+    "Very favorably":                                     5,
+}
+fav_cols = [c for c in df_seen.columns if c.startswith("fav_")]
+df_seen = df_seen.with_columns(
+    [pl.col(c).replace(fav_map).cast(pl.Float64) for c in fav_cols]
+)
+
+df_seen.select(
+    ["age_num", "edu_num", "income_num"] + fav_cols[:3]
+).head(5)
+```
+
+Age, education, and income are now numbers on a scale from lowest to highest. Favorability columns go 0-5 where 0 means unfamiliar and 5 is very favorable.
+
+---
+
+### Task 3 - Validate Dataset Against Article (2 Charts)
+
+Picked two charts from the article to rebuild and check our data lines up.
+
+**Chart 1 - "Have you seen any of the 6 Star Wars films?"**
+
+Article says about 79% had seen at least one. Let's see if our numbers match.
+
+```{python}
+seen_summary = (
+    df.group_by("seen_any")
+    .len()
+    .with_columns((pl.col("len") / df.shape[0] * 100).round(1).alias("pct"))
+    .sort("len", descending=True)
+)
+
+chart1 = (
+    ggplot(seen_summary.to_pandas(), aes(x="seen_any", y="pct", fill="seen_any"))
+    + geom_bar(stat="identity", alpha=0.85, show_legend=False)
+    + geom_text(aes(label="pct"), nudge_y=1, size=11)
+    + labs(
+        title="Have You Seen Any of the 6 Star Wars Films?",
+        subtitle="Recreated from FiveThirtyEight (2014 survey, n=1,186)",
+        x="Response",
+        y="Percent of Respondents"
+    )
+    + scale_fill_manual(values={"Yes": "#4C72B0", "No": "#DD8452"})
+    + theme_light()
+    + ylim(0, 90)
+)
+chart1
+```
+
+**Chart 2 - "Who shot first?" (Han Solo vs. Greedo)**
+
+Probably the most famous question in the whole survey.
+
+```{python}
+shot_first = (
+    df.filter(pl.col("who_shot_first").is_not_null())
+    .group_by("who_shot_first")
+    .len()
+    .with_columns(
+        (pl.col("len") / df.filter(pl.col("who_shot_first").is_not_null()).shape[0] * 100)
+        .round(1).alias("pct")
+    )
+    .sort("len", descending=True)
+)
+
+chart2 = (
+    ggplot(shot_first.to_pandas(), aes(x="who_shot_first", y="pct", fill="who_shot_first"))
+    + geom_bar(stat="identity", alpha=0.85, show_legend=False)
+    + geom_text(aes(label="pct"), nudge_y=1, size=11)
+    + labs(
+        title="Who Shot First? Han Solo or Greedo?",
+        subtitle="Among respondents who have seen the films, FiveThirtyEight (2014)",
+        x="",
+        y="Percent"
+    )
+    + theme_light()
+    + ylim(0, 60)
+)
+chart2
+```
+
+Both charts look close to the article, so the dataset checks out.
+
+---
+
+## Results
+
+### Machine Learning - Predict Income >= $50k
+
+Used a Random Forest to predict whether someone makes $50k or more. Features are age, education, which movies they've seen, favorability ratings, and whether they call themselves a fan.
+
+```{python}
+for col in ["star_wars_fan", "star_trek_fan", "know_expanded_universe", "expanded_universe_fan"]:
+    df_seen = df_seen.with_columns(
+        pl.when(pl.col(col) == "Yes").then(pl.lit(1))
+          .when(pl.col(col) == "No").then(pl.lit(0))
+          .otherwise(None)
+          .cast(pl.Float64)
+          .alias(col)
+    )
+
+for col in [c for c in df_seen.columns if c.startswith("seen_") and c != "seen_any"]:
+    df_seen = df_seen.with_columns(
+        pl.col(col).is_not_null().cast(pl.Float64).alias(col)
+    )
+
+ml_features = (
+    ["age_num", "edu_num", "star_wars_fan", "star_trek_fan",
+     "know_expanded_universe", "expanded_universe_fan"]
+    + [c for c in df_seen.columns if c.startswith("seen_") and c != "seen_any"]
+    + fav_cols
+)
+
+df_ml = df_seen.select(ml_features + ["income_num"]).drop_nulls()
+
+X = df_ml.select(ml_features).to_pandas()
+y = (df_ml["income_num"] >= 3).to_pandas().astype(int)  # 1 = makes $50k+
+
+X_train, X_test, y_train, y_test = train_test_split(
+    X, y, test_size=0.25, random_state=42
+)
+
+clf = RandomForestClassifier(n_estimators=200, max_depth=6, random_state=42)
+clf.fit(X_train, y_train)
+y_pred = clf.predict(X_test)
+
+acc = metrics.accuracy_score(y_test, y_pred)
+print(f"Test Accuracy: {acc:.4f} ({acc*100:.2f}%)")
+print()
+print(metrics.classification_report(y_test, y_pred, target_names=["<$50k", ">=$50k"]))
+```
+
+```{python}
+import pandas as pd
+
+imp_df = pd.DataFrame({
+    "feature": ml_features,
+    "importance": clf.feature_importances_
+}).sort_values("importance", ascending=False).head(12)
+
+chart3 = (
+    ggplot(imp_df, aes(x="feature", y="importance"))
+    + geom_bar(stat="identity", fill="#4C72B0", alpha=0.85)
+    + coord_flip()
+    + labs(
+        title="Top 12 Feature Importances - Income Prediction",
+        x="Feature",
+        y="Importance"
+    )
+    + theme_light()
+)
+chart3
+```
+
+Got around 67-70% accuracy on the test set. Education and age are the top predictors by a decent margin, which tracks. The Star Wars specific stuff like fan status and movie favorability didn't really move the needle.
+
+---
+
+## Conclusion
+
+The regex worked clean across all 1,186 rows, no failures pulling names or domains. After filtering to film watchers and recoding the ordinals, the data was ready to model. The two rebuilt charts match the article close enough that I'm confident it's the same dataset. The income model lands around 68% accuracy. Not amazing, but better than a coin flip, and honestly you wouldn't expect Star Wars preferences to predict income that well anyway. Makes sense that education and age are doing most of the work.
